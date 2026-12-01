@@ -80,6 +80,7 @@ struct QuestMeta {
 
 struct WikiStepGuide {
     std::string rowTitle;
+    std::string wikiPage;
     std::string area;
     std::string cleanNotes;
     std::string waypointName;
@@ -165,7 +166,24 @@ struct EvaluatedBitView {
     std::string guideNotes;
     std::string waypointName;
     std::string waypointChatLink;
+    std::string wikiUrl;
     int         childAchievementId = 0;
+};
+
+struct MapCoordPoint {
+    std::string name;
+    std::string chatLink; // Non-empty for waypoints
+    double      x = 0.0;
+    double      y = 0.0;
+};
+
+struct MapGeometryMeta {
+    uint32_t                   mapId = 0;
+    std::string                mapName;
+    std::vector<MapCoordPoint> waypoints;
+    std::vector<MapCoordPoint> sectors;
+    std::vector<MapCoordPoint> pois;
+    bool                       loaded = false;
 };
 
 struct EvaluatedChainNode {
@@ -248,6 +266,9 @@ struct AddonSettings {
     bool                      autoAdvanceQuestline = false; // Auto-replace completed goal with next in chain
     float                     hudBgAlpha           = 0.78f;
     float                     hudMaxHeight         = 420.0f;
+    float                     hudWidth             = 440.0f;
+    float                     hudHeight            = 440.0f;
+    float                     hudScale             = 1.0f;
     int                       refreshIntervalSec   = 60;
     std::vector<TrackedEntry> tracked;
 };

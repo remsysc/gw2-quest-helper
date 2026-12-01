@@ -1,4 +1,4 @@
-# GW2 Quest Helper v1.6.3 (Raidcore Nexus Addon)
+# GW2 Quest Helper v1.8.0 (Raidcore Nexus Addon)
 
 An in-game **Guild Wars 2** questline, collection, achievement, and Wiki waypoint tracker built for **Raidcore Nexus** (`x64` DirectX11 overlay).
 
@@ -12,11 +12,12 @@ An in-game **Guild Wars 2** questline, collection, achievement, and Wiki waypoin
   - **Smart "Up Next" & Auto-Advance:** Surfaces NPC turn-in reminders (e.g., *"Return to Gorrik in Dragonfall..."*) and lets you advance with one click — or **auto-replace** completed stages when **Auto-Advance** is enabled in Settings.
   - **Category-Display Meta-Achievements:** Automatically expands achievements like *"Return to the Domain of Istan"* by fetching their constituent category achievements, progress, and category icons via `/v2/achievements/categories`.
 
-- **Auto-Fitting In-Game HUD Overlay (`ALT+SHIFT+H`)**
+- **Resizable & Scalable In-Game HUD Overlay (`ALT+SHIFT+H`)**
+  - **Drag-to-Resize & UI Scale (`0.75x – 1.50x`):** Drag any corner or edge of the unlocked HUD window to resize freely (`280x160` to `1100x1000 px`), fine-tune **HUD Width**, **HUD Height**, and **HUD UI Scale** in Settings, or reset with one click (`settings.json` persisted).
   - **Scrollable & Readable UI:** Dark-slate and gold ImGui theme, bottom gradient fade + `+N more` overflow indicator, segmented progress bars with crisp outlined labels, native GW2 font (`NexusLink->Font`), and async GW2 icons.
-  - **Area-Grouped & Multi-Column Checklists:** Groups consecutive collection steps by zone sub-headers and switches checklists with `> 8` visible steps into a compact 2-column layout.
+  - **Responsive Area-Grouped Checklists:** Groups consecutive collection steps by zone sub-headers and adapts smoothly between 2-column and 1-column layouts based on window width and UI scale.
   - **Instant Local Step Check-Off & Cache-Aware Sync:** Click any incomplete step circle (`○`) on the HUD to mark it done immediately without waiting for ArenaNet's API cache (with click-to-unmark and `Undo`); automatically reconciles when the API catches up, reads HTTP cache headers to poll right when caches roll over, and syncs on map changes.
-  - **In-Game Wiki Walkthroughs & Waypoint Copy:** Hover collection steps for Wiki directions and click any cyan waypoint diamond to copy its `[&...]` chat link straight to the clipboard.
+  - **Per-Objective Closest Waypoints & Wiki Links:** Hover collection steps for Wiki directions, click any cyan waypoint diamond (`[&...]`) for coordinate-matched nearest waypoints, or open a step's GW2 Wiki page directly from the inline Wiki icon.
   - **Map-Aware Priority & Filtering:** Highlights active-map goals with a green map-pin icon, floats them to the top, optionally filters the HUD to the current map, and triggers Nexus toast alerts on progress.
 
 ---

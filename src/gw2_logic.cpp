@@ -99,6 +99,23 @@ std::string WikiTitleToUrlSlug(const std::string& title) {
     return UrlEncode(slug);
 }
 
+std::string WikiLinkToUrl(const std::string& pageOrAnchor) {
+    std::string s = Trim(pageOrAnchor);
+    if (s.empty()) return "";
+    size_t hash = s.find('#');
+    if (hash == std::string::npos) {
+        return "https://wiki.guildwars2.com/wiki/" + WikiTitleToUrlSlug(s);
+    }
+    std::string page   = Trim(s.substr(0, hash));
+    std::string anchor = Trim(s.substr(hash + 1));
+    if (page.empty()) return "";
+    std::string url = "https://wiki.guildwars2.com/wiki/" + WikiTitleToUrlSlug(page);
+    if (!anchor.empty()) {
+        url += "#" + WikiTitleToUrlSlug(anchor);
+    }
+    return url;
+}
+
 std::string SanitizeWikiSearchTerm(const std::string& query) {
     std::string clean;
     clean.reserve(query.size());
@@ -653,6 +670,211 @@ bool ParseMapNameJson(const std::string& jsonStr, std::string& outMapName) {
     return false;
 }
 
+bool ParseMapDetailsJson(const std::string& jsonStr,
+                         std::string& outMapName,
+                         int& outContinentId,
+                         int& outRegionId,
+                         int& outDefaultFloor,
+                         std::vector<int>& outFloors) {
+    json doc = json::parse(jsonStr, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return false;
+    if (!doc.contains("name") || !doc["name"].is_string()) return false;
+    outMapName      = doc["name"].get<std::string>();
+    outContinentId  = doc.value("continent_id", 0);
+    outRegionId     = doc.value("region_id", 0);
+    outDefaultFloor = doc.value("default_floor", 0);
+    outFloors.clear();
+    if (doc.contains("floors") && doc["floors"].is_array()) {
+        for (const auto& fl : doc["floors"]) {
+            if (fl.is_number_integer()) outFloors.push_back(fl.get<int>());
+        }
+    }
+    return outContinentId > 0 && outRegionId > 0;
+}
+
+bool ParseContinentMapGeometryJson(const std::string& jsonStr,
+                                   uint32_t mapId,
+                                   const std::string& fallbackMapName,
+                                   MapGeometryMeta& outGeo) {
+    json doc = json::parse(jsonStr, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return false;
+
+    outGeo = MapGeometryMeta{};
+    outGeo.mapId   = mapId;
+    outGeo.mapName = doc.value("name", fallbackMapName);
+    if (outGeo.mapName.empty()) outGeo.mapName = fallbackMapName;
+
+    auto readCoord = [](const json& obj, double& ox, double& oy) -> bool {
+        if (!obj.is_object() || !obj.contains("coord") || !obj["coord"].is_array() || obj["coord"].size() < 2) {
+            return false;
+        }
+        if (!obj["coord"][0].is_number() || !obj["coord"][1].is_number()) return false;
+        ox = obj["coord"][0].get<double>();
+        oy = obj["coord"][1].get<double>();
+        return true;
+    };
+
+    if (doc.contains("points_of_interest") && doc["points_of_interest"].is_object()) {
+        for (auto it = doc["points_of_interest"].begin(); it != doc["points_of_interest"].end(); ++it) {
+            const auto& poi = it.value();
+            double x = 0.0, y = 0.0;
+            if (!readCoord(poi, x, y)) continue;
+            std::string name = poi.value("name", "");
+            std::string type = poi.value("type", "");
+            if (type == "waypoint") {
+                std::string link = poi.value("chat_link", "");
+                if (link.empty() && poi.contains("id") && poi["id"].is_number_integer()) {
+                    link = EncodeMapChatLink(poi["id"].get<int>());
+                }
+                if (!link.empty()) {
+                    outGeo.waypoints.push_back(MapCoordPoint{name, link, x, y});
+                }
+            } else if (!name.empty()) {
+                outGeo.pois.push_back(MapCoordPoint{name, "", x, y});
+            }
+        }
+    }
+
+    if (doc.contains("sectors") && doc["sectors"].is_object()) {
+        for (auto it = doc["sectors"].begin(); it != doc["sectors"].end(); ++it) {
+            const auto& sec = it.value();
+            double x = 0.0, y = 0.0;
+            if (!readCoord(sec, x, y)) continue;
+            std::string name = sec.value("name", "");
+            if (!name.empty()) {
+                outGeo.sectors.push_back(MapCoordPoint{name, "", x, y});
+            }
+        }
+    }
+
+    outGeo.loaded = !outGeo.waypoints.empty();
+    return outGeo.loaded;
+}
+
+static bool NearestWaypointToCoord(const MapGeometryMeta& geo,
+                                   double x,
+                                   double y,
+                                   std::string& outWpName,
+                                   std::string& outWpChatLink) {
+    if (geo.waypoints.empty()) return false;
+    const MapCoordPoint* best = nullptr;
+    double bestDistSq = 0.0;
+    for (const auto& wp : geo.waypoints) {
+        if (wp.chatLink.empty()) continue;
+        double dx = wp.x - x;
+        double dy = wp.y - y;
+        double d2 = dx * dx + dy * dy;
+        if (!best || d2 < bestDistSq) {
+            best       = &wp;
+            bestDistSq = d2;
+        }
+    }
+    if (!best) return false;
+    outWpName     = best->name;
+    outWpChatLink = best->chatLink;
+    return true;
+}
+
+bool FindClosestWaypointInMaps(const std::unordered_map<uint32_t, MapGeometryMeta>& mapGeos,
+                               const std::string& areaHint,
+                               const std::string& textHint,
+                               std::string& outWpName,
+                               std::string& outWpChatLink) {
+    if (mapGeos.empty()) return false;
+    std::string cleanArea = Trim(areaHint);
+    std::string lowerArea = ToLower(cleanArea);
+
+    // 1. Exact case-insensitive match of areaHint against sector or POI
+    if (!lowerArea.empty()) {
+        for (const auto& kv : mapGeos) {
+            const auto& geo = kv.second;
+            if (!geo.loaded || geo.waypoints.empty()) continue;
+            for (const auto& sec : geo.sectors) {
+                if (ToLower(sec.name) == lowerArea) {
+                    return NearestWaypointToCoord(geo, sec.x, sec.y, outWpName, outWpChatLink);
+                }
+            }
+            for (const auto& poi : geo.pois) {
+                if (ToLower(poi.name) == lowerArea) {
+                    return NearestWaypointToCoord(geo, poi.x, poi.y, outWpName, outWpChatLink);
+                }
+            }
+        }
+
+        // 2. Whole-phrase match of areaHint containing or contained by a sector/POI name
+        const MapGeometryMeta* bestGeo = nullptr;
+        const MapCoordPoint*   bestPt  = nullptr;
+        size_t bestScore = 0;
+        for (const auto& kv : mapGeos) {
+            const auto& geo = kv.second;
+            if (!geo.loaded || geo.waypoints.empty()) continue;
+            auto consider = [&](const std::vector<MapCoordPoint>& pts) {
+                for (const auto& pt : pts) {
+                    if (pt.name.size() < 4) continue;
+                    if (ContainsWholePhraseCaseInsensitive(cleanArea, pt.name) ||
+                        ContainsWholePhraseCaseInsensitive(pt.name, cleanArea)) {
+                        if (pt.name.size() > bestScore) {
+                            bestScore = pt.name.size();
+                            bestGeo   = &geo;
+                            bestPt    = &pt;
+                        }
+                    }
+                }
+            };
+            consider(geo.sectors);
+            consider(geo.pois);
+        }
+        if (bestGeo && bestPt) {
+            return NearestWaypointToCoord(*bestGeo, bestPt->x, bestPt->y, outWpName, outWpChatLink);
+        }
+    }
+
+    // 3. Whole-phrase match of any sector or POI mentioned inside textHint
+    if (!textHint.empty()) {
+        const MapGeometryMeta* bestGeo = nullptr;
+        const MapCoordPoint*   bestPt  = nullptr;
+        size_t bestLen = 0;
+        for (const auto& kv : mapGeos) {
+            const auto& geo = kv.second;
+            if (!geo.loaded || geo.waypoints.empty()) continue;
+            auto scanPts = [&](const std::vector<MapCoordPoint>& pts) {
+                for (const auto& pt : pts) {
+                    if (pt.name.size() < 5) continue;
+                    if (ContainsWholePhraseCaseInsensitive(textHint, pt.name) && pt.name.size() > bestLen) {
+                        bestLen = pt.name.size();
+                        bestGeo = &geo;
+                        bestPt  = &pt;
+                    }
+                }
+            };
+            scanPts(geo.sectors);
+            scanPts(geo.pois);
+        }
+        if (bestGeo && bestPt) {
+            return NearestWaypointToCoord(*bestGeo, bestPt->x, bestPt->y, outWpName, outWpChatLink);
+        }
+    }
+
+    // 4. Whole-phrase match of geo.mapName in areaHint or textHint -> pick map's central waypoint
+    for (const auto& kv : mapGeos) {
+        const auto& geo = kv.second;
+        if (!geo.loaded || geo.waypoints.empty() || geo.mapName.size() < 4) continue;
+        if ((!cleanArea.empty() && ContainsWholePhraseCaseInsensitive(cleanArea, geo.mapName)) ||
+            (!textHint.empty() && ContainsWholePhraseCaseInsensitive(textHint, geo.mapName))) {
+            double avgX = 0.0, avgY = 0.0;
+            for (const auto& wp : geo.waypoints) {
+                avgX += wp.x;
+                avgY += wp.y;
+            }
+            avgX /= static_cast<double>(geo.waypoints.size());
+            avgY /= static_cast<double>(geo.waypoints.size());
+            return NearestWaypointToCoord(geo, avgX, avgY, outWpName, outWpChatLink);
+        }
+    }
+
+    return false;
+}
+
 std::vector<SearchResultItem> ParseWikiAskResultsJson(const std::string& jsonStr, EntryKind kind) {
     std::vector<SearchResultItem> out;
     json doc = json::parse(jsonStr, nullptr, false);
@@ -738,6 +960,42 @@ std::string ParseWikiParentCollectionNameJson(const std::string& jsonStr) {
         }
     }
     return "";
+}
+
+void ParseWikiLocationMetaJson(const std::string& jsonStr,
+                               std::string& outLocatedInZone,
+                               uint32_t& outMapId) {
+    outLocatedInZone.clear();
+    outMapId = 0;
+    json doc = json::parse(jsonStr, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return;
+    if (!doc.contains("query") || !doc["query"].is_object()) return;
+    const auto& q = doc["query"];
+    if (!q.contains("results") || !q["results"].is_object()) return;
+
+    for (auto it = q["results"].begin(); it != q["results"].end(); ++it) {
+        const auto& val = it.value();
+        if (!val.is_object() || !val.contains("printouts") || !val["printouts"].is_object()) continue;
+        const auto& po = val["printouts"];
+        if (po.contains("Has map id") && po["Has map id"].is_array() && !po["Has map id"].empty()) {
+            const auto& v = po["Has map id"][0];
+            if (v.is_number_integer()) {
+                int mid = v.get<int>();
+                if (mid > 0) outMapId = static_cast<uint32_t>(mid);
+            }
+        }
+        if (po.contains("Located in") && po["Located in"].is_array() && !po["Located in"].empty()) {
+            const auto& first = po["Located in"][0];
+            if (first.is_object() && first.contains("fulltext") && first["fulltext"].is_string()) {
+                std::string ft = first["fulltext"].get<std::string>();
+                size_t hash = ft.find('#');
+                outLocatedInZone = Trim((hash == std::string::npos) ? ft : ft.substr(0, hash));
+            } else if (first.is_string()) {
+                outLocatedInZone = Trim(first.get<std::string>());
+            }
+        }
+        if (outMapId > 0 || !outLocatedInZone.empty()) break;
+    }
 }
 
 std::string CleanWikitextMarkup(const std::string& raw, std::string* outFirstWaypointName) {
@@ -884,18 +1142,24 @@ WikiAchievementGuide ParseWikiAchievementGuideJson(const std::string& parseJsonS
 
             if (tmplName == "collection table row" || tmplName == "achievement table row") {
                 WikiStepGuide step{};
+                std::string rawTitle;
+                std::string rawPage;
                 std::string rawNotes;
                 std::string rawArea;
 
                 for (size_t k = 1; k < parts.size(); ++k) {
                     size_t eq = parts[k].find('=');
                     if (eq == std::string::npos) {
+                        if (rawTitle.empty()) rawTitle = Trim(parts[k]);
                         if (step.rowTitle.empty()) step.rowTitle = CleanWikitextMarkup(parts[k]);
                     } else {
                         std::string paramKey = ToLower(Trim(parts[k].substr(0, eq)));
                         std::string paramVal = Trim(parts[k].substr(eq + 1));
                         if (paramKey == "1" && step.rowTitle.empty()) {
+                            rawTitle = paramVal;
                             step.rowTitle = CleanWikitextMarkup(paramVal);
+                        } else if (paramKey == "page" && rawPage.empty()) {
+                            rawPage = paramVal;
                         } else if (paramKey == "col1" || paramKey == "area" || paramKey == "location" || paramKey == "zone") {
                             std::string lv = ToLower(paramVal);
                             if (lv.find(".jpg") == std::string::npos && lv.find(".png") == std::string::npos && rawArea.empty()) {
@@ -907,9 +1171,64 @@ WikiAchievementGuide ParseWikiAchievementGuideJson(const std::string& parseJsonS
                     }
                 }
 
+                if (!rawPage.empty()) {
+                    step.wikiPage = rawPage;
+                } else if (!rawTitle.empty()) {
+                    size_t open = rawTitle.find("[[");
+                    if (open != std::string::npos) {
+                        size_t close = rawTitle.find("]]", open + 2);
+                        if (close != std::string::npos) {
+                            std::string inner = rawTitle.substr(open + 2, close - (open + 2));
+                            std::string low   = ToLower(inner);
+                            if (low.rfind("file:", 0) != 0 && low.rfind("image:", 0) != 0 && low.rfind("category:", 0) != 0) {
+                                size_t pipe = inner.find('|');
+                                step.wikiPage = Trim((pipe == std::string::npos) ? inner : inner.substr(0, pipe));
+                            }
+                        }
+                    }
+                }
+
                 std::string wpName;
                 step.area         = CleanWikitextMarkup(rawArea, &wpName);
                 step.cleanNotes   = CleanWikitextMarkup(rawNotes, &wpName);
+                if (wpName.empty() && !step.cleanNotes.empty()) {
+                    // Detect plain-text "<Proper Words> waypoint" mentions (e.g. "west of the Crystal Bloom Camp waypoint")
+                    std::string lowNotes = ToLower(step.cleanNotes);
+                    size_t wpPos = lowNotes.find(" waypoint");
+                    if (wpPos != std::string::npos && wpPos > 0) {
+                        std::string prefix = Trim(step.cleanNotes.substr(0, wpPos));
+                        std::istringstream iss(prefix);
+                        std::vector<std::string> tokens;
+                        std::string tok;
+                        while (iss >> tok) tokens.push_back(tok);
+
+                        std::vector<std::string> wpWords;
+                        for (int ti = static_cast<int>(tokens.size()) - 1; ti >= 0 && wpWords.size() < 4; --ti) {
+                            const std::string& tw = tokens[static_cast<size_t>(ti)];
+                            std::string lw = ToLower(tw);
+                            if (lw == "the" || lw == "from" || lw == "of" || lw == "near" || lw == "at" || lw == "to") {
+                                if (lw == "of" && !wpWords.empty()) {
+                                    wpWords.push_back(tw);
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (!tw.empty() && std::isupper(static_cast<unsigned char>(tw[0]))) {
+                                wpWords.push_back(tw);
+                            } else {
+                                break;
+                            }
+                        }
+                        if (!wpWords.empty()) {
+                            std::string guessed;
+                            for (int wi = static_cast<int>(wpWords.size()) - 1; wi >= 0; --wi) {
+                                if (!guessed.empty()) guessed.push_back(' ');
+                                guessed += wpWords[static_cast<size_t>(wi)];
+                            }
+                            wpName = guessed + " Waypoint";
+                        }
+                    }
+                }
                 step.waypointName = wpName;
 
                 DecodedChatLink existingLink = DecodeChatLink(rawArea + " " + rawNotes);
@@ -1063,7 +1382,8 @@ EvaluatedEntryView EvaluateTrackedEntry(
     const std::unordered_map<int, WikiAchievementGuide>& wikiGuides,
     const std::unordered_map<std::string, int>& achievementNameToId,
     const std::unordered_map<int, QuestlineChainInfo>& chainInfoByAchId,
-    const std::unordered_map<std::string, QuestlineRoadmapMeta>& navRoadmaps) {
+    const std::unordered_map<std::string, QuestlineRoadmapMeta>& navRoadmaps,
+    const std::unordered_map<uint32_t, MapGeometryMeta>& mapGeometries) {
 
     EvaluatedEntryView view{};
     view.entry         = entry;
@@ -1139,15 +1459,23 @@ EvaluatedEntryView EvaluateTrackedEntry(
                     if (bv.localCompleted) ++view.localCheckedCount;
 
                     std::string subLabel = "Achievement #" + std::to_string(subId);
+                    std::string subTextHint;
                     auto smIt = achievementMeta.find(subId);
                     if (smIt != achievementMeta.end() && !smIt->second.name.empty()) {
                         subLabel      = smIt->second.name;
                         bv.guideNotes = smIt->second.requirement;
+                        bv.wikiUrl    = WikiLinkToUrl(smIt->second.name);
+                        subTextHint   = smIt->second.name + " " + smIt->second.requirement;
                         if (!activeMapName.empty() &&
                             (ContainsWholePhraseCaseInsensitive(smIt->second.name, activeMapName) ||
                              ContainsWholePhraseCaseInsensitive(smIt->second.requirement, activeMapName))) {
                             view.matchesCurrentMap = true;
                         }
+                    } else {
+                        bv.wikiUrl = view.wikiUrl;
+                    }
+                    if (!subTextHint.empty()) {
+                        FindClosestWaypointInMaps(mapGeometries, "", subTextHint, bv.waypointName, bv.waypointChatLink);
                     }
                     if (!bv.completed && subProg && subProg->max > 1) {
                         subLabel += " (" + std::to_string(subProg->current) + "/" + std::to_string(subProg->max) + ")";
@@ -1208,8 +1536,8 @@ EvaluatedEntryView EvaluateTrackedEntry(
                         : bitMeta.text;
                 }
 
+                const WikiStepGuide* matchedStep = nullptr;
                 if (guide && !guide->steps.empty()) {
-                    const WikiStepGuide* matchedStep = nullptr;
                     if (guide->steps.size() == meta.bits.size() &&
                         static_cast<size_t>(bitMeta.index) < guide->steps.size()) {
                         matchedStep = &guide->steps[static_cast<size_t>(bitMeta.index)];
@@ -1246,6 +1574,43 @@ EvaluatedEntryView EvaluateTrackedEntry(
                         bv.childAchievementId = chIt->second;
                         break;
                     }
+                }
+
+                // Resolve closest waypoint via GW2 map geometry coordinates if Wiki didn't give an explicit chat link
+                if (bv.waypointChatLink.empty()) {
+                    FindClosestWaypointInMaps(mapGeometries, bv.area, bv.label + " " + bv.guideNotes,
+                                              bv.waypointName, bv.waypointChatLink);
+                }
+
+                // Resolve direct per-objective GW2 Wiki URL
+                if (bv.childAchievementId > 0) {
+                    auto chMetaIt = achievementMeta.find(bv.childAchievementId);
+                    if (chMetaIt != achievementMeta.end() && !chMetaIt->second.name.empty()) {
+                        bv.wikiUrl = WikiLinkToUrl(chMetaIt->second.name);
+                    }
+                }
+                if (bv.wikiUrl.empty() && matchedStep) {
+                    if (!matchedStep->wikiPage.empty()) {
+                        bv.wikiUrl = WikiLinkToUrl(matchedStep->wikiPage);
+                    } else if (!matchedStep->rowTitle.empty()) {
+                        bv.wikiUrl = WikiLinkToUrl(matchedStep->rowTitle);
+                    }
+                }
+                if (bv.wikiUrl.empty() && bitMeta.type == BitType::Item && !resolvedItemName.empty()) {
+                    std::string cleanPage = resolvedItemName;
+                    cleanPage.erase(std::remove(cleanPage.begin(), cleanPage.end(), '#'), cleanPage.end());
+                    bv.wikiUrl = WikiLinkToUrl(cleanPage);
+                }
+                if (bv.wikiUrl.empty() && bitMeta.type == BitType::Skin && bitMeta.id > 0) {
+                    auto skIt = skinNames.find(bitMeta.id);
+                    if (skIt != skinNames.end() && !skIt->second.empty()) bv.wikiUrl = WikiLinkToUrl(skIt->second);
+                }
+                if (bv.wikiUrl.empty() && bitMeta.type == BitType::MiniPet && bitMeta.id > 0) {
+                    auto mnIt = miniNames.find(bitMeta.id);
+                    if (mnIt != miniNames.end() && !mnIt->second.empty()) bv.wikiUrl = WikiLinkToUrl(mnIt->second);
+                }
+                if (bv.wikiUrl.empty()) {
+                    bv.wikiUrl = view.wikiUrl;
                 }
 
                 view.bits.push_back(std::move(bv));
@@ -1532,7 +1897,10 @@ AddonSettings DeserializeSettings(const std::string& jsonStr) {
     s.showProgressAlerts   = doc.value("show_progress_alerts", true);
     s.autoAdvanceQuestline = doc.value("auto_advance_questline", false);
     s.hudBgAlpha           = std::clamp(doc.value("hud_bg_alpha", 0.78f), 0.15f, 1.0f);
-    s.hudMaxHeight         = std::clamp(doc.value("hud_max_height", 420.0f), 180.0f, 900.0f);
+    s.hudMaxHeight         = std::clamp(doc.value("hud_max_height", 420.0f), 160.0f, 1000.0f);
+    s.hudWidth             = std::clamp(doc.value("hud_width", 440.0f), 280.0f, 1100.0f);
+    s.hudHeight            = std::clamp(doc.value("hud_height", doc.contains("hud_max_height") ? s.hudMaxHeight : 440.0f), 160.0f, 1000.0f);
+    s.hudScale             = std::clamp(doc.value("hud_scale", 1.0f), 0.75f, 1.50f);
     s.refreshIntervalSec   = std::clamp(doc.value("refresh_interval_sec", 60), 30, 900);
 
     if (doc.contains("tracked") && doc["tracked"].is_array()) {
@@ -1587,6 +1955,9 @@ std::string SerializeSettings(const AddonSettings& s) {
     doc["auto_advance_questline"]    = s.autoAdvanceQuestline;
     doc["hud_bg_alpha"]              = s.hudBgAlpha;
     doc["hud_max_height"]            = s.hudMaxHeight;
+    doc["hud_width"]                 = s.hudWidth;
+    doc["hud_height"]                = s.hudHeight;
+    doc["hud_scale"]                 = s.hudScale;
     doc["refresh_interval_sec"]      = s.refreshIntervalSec;
 
     json arr = json::array();

@@ -529,7 +529,7 @@ struct AreaBitGroup {
     std::vector<const EvaluatedBitView*> items;
 };
 
-template <typename PinFn, typename ToggleBitFn>
+template <typename PinFn, typename ToggleBitFn, typename OpenUrlFn>
 void RenderHudStepItem(const EvaluatedBitView& bit,
                        bool showAreaSuffix,
                        bool interactive,
@@ -538,17 +538,22 @@ void RenderHudStepItem(const EvaluatedBitView& bit,
                        const TrackerService& service,
                        PinFn&& pinSubCollection,
                        ToggleBitFn&& toggleLocalBit,
+                       OpenUrlFn&& openWikiUrl,
                        std::string& lastCopiedWp) {
     ImGui::PushID(bit.index);
     if (ImGui::GetCursorScreenPos().y > viewBottom - 4.0f) {
         ++clippedStepsBelow;
     }
 
-    bool hasWpBtn  = interactive && !bit.completed && !bit.waypointChatLink.empty();
-    bool hasPinBtn = interactive && !bit.completed && bit.childAchievementId > 0 &&
-                     !service.IsPinned(EntryKind::Achievement, bit.childAchievementId);
-    float boxSz      = std::max(18.0f, ImGui::GetTextLineHeight());
-    float btnReserve = (hasWpBtn ? (boxSz + 10.0f) : 0.0f) + (hasPinBtn ? (boxSz + 6.0f) : 0.0f);
+    bool hasWpBtn   = interactive && !bit.completed && !bit.waypointChatLink.empty();
+    bool hasWikiBtn = interactive && !bit.completed && !bit.wikiUrl.empty() && static_cast<bool>(openWikiUrl);
+    bool hasPinBtn  = interactive && !bit.completed && bit.childAchievementId > 0 &&
+                      !service.IsPinned(EntryKind::Achievement, bit.childAchievementId);
+    float wpBoxSz    = std::max(18.0f, ImGui::GetTextLineHeight());
+    float smallBoxSz = std::max(16.0f, ImGui::GetTextLineHeight());
+    float btnReserve = (hasWpBtn ? (wpBoxSz + 10.0f) : 0.0f) +
+                       (hasWikiBtn ? (smallBoxSz + 6.0f) : 0.0f) +
+                       (hasPinBtn ? (smallBoxSz + 6.0f) : 0.0f);
     float startX     = ImGui::GetCursorPosX();
     float regionMaxX = startX + ImGui::GetContentRegionAvail().x - 8.0f;
     float wrapX      = std::max(startX + 110.0f, regionMaxX - btnReserve);
@@ -596,6 +601,13 @@ void RenderHudStepItem(const EvaluatedBitView& bit,
         if (DrawIconButton("##StepWp", IconBtnKind::WaypointDiamond, wpTip.c_str())) {
             ImGui::SetClipboardText(bit.waypointChatLink.c_str());
             lastCopiedWp = bit.waypointChatLink;
+        }
+    }
+    if (hasWikiBtn) {
+        ImGui::SameLine(0.0f, hasWpBtn ? 5.0f : 7.0f);
+        std::string wikiTip = "Open GW2 Wiki: " + bit.label;
+        if (DrawIconButton("##StepWiki", IconBtnKind::ExternalWiki, wikiTip.c_str())) {
+            openWikiUrl(bit.wikiUrl);
         }
     }
     if (hasPinBtn) {
@@ -696,38 +708,39 @@ void UiRenderer::RenderNexusOptions() {
     changed |= ImGui::Checkbox("Toast Alerts on Progress", &updated.showProgressAlerts);
     changed |= ImGui::Checkbox("Hide HUD in Combat", &updated.hideInCombat);
     changed |= ImGui::Checkbox("Hide HUD on Loading / Char Select", &updated.hideOutsideGameplay);
+    ImGui::SetNextItemWidth(200.0f);
+    changed |= ImGui::SliderFloat("HUD UI Scale", &updated.hudScale, 0.75f, 1.50f, "%.2fx");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset HUD Size")) {
+        updated.hudWidth     = 440.0f;
+        updated.hudHeight    = 440.0f;
+        updated.hudMaxHeight = 440.0f;
+        updated.hudScale     = 1.0f;
+        pendingHudSizeApply_ = true;
+        changed = true;
+    }
     if (changed) {
         service_.UpdateDisplaySettings(updated);
     }
 }
 
 void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameState*/) {
-    bool anyTwoCol = false;
-    for (const auto& ev : snap.evaluatedEntries) {
-        if (snap.settings.hideCompletedEntries && ev.completed) continue;
-        if (snap.settings.filterCurrentMapOnly && !ev.matchesCurrentMap) continue;
-        if (ev.entry.expanded && !ev.bits.empty()) {
-            int visBits = 0;
-            for (const auto& b : ev.bits) {
-                if (!(b.completed && snap.settings.hideCompletedBits)) ++visBits;
-            }
-            if (visBits > 8) {
-                anyTwoCol = true;
-                break;
-            }
-        }
-    }
-
-    float bodyW   = anyTwoCol ? 452.0f : 356.0f;
-    float minWinW = bodyW + 20.0f;
+    float scale = std::clamp(snap.settings.hudScale, 0.75f, 1.50f);
 
     ThemeScope theme(true);
     ImGui::SetNextWindowSizeConstraints(
-        ImVec2(minWinW, 0.0f),
-        ImVec2(560.0f, snap.settings.hudMaxHeight));
+        ImVec2(280.0f, 160.0f),
+        ImVec2(1100.0f, 1000.0f));
+    bool applySizeNow = pendingHudSizeApply_;
+    ImGui::SetNextWindowSize(
+        ImVec2(snap.settings.hudWidth, snap.settings.hudHeight),
+        applySizeNow ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+    pendingHudSizeApply_ = false;
     ImGui::SetNextWindowBgAlpha(snap.settings.hudBgAlpha);
 
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize;
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse |
+                             ImGuiWindowFlags_NoScrollbar |
+                             ImGuiWindowFlags_NoScrollWithMouse;
     if (snap.settings.lockHud) {
         flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
         if (snap.settings.clickThroughWhenLock) {
@@ -740,6 +753,20 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
     bool interactive = !(snap.settings.lockHud && snap.settings.clickThroughWhenLock);
 
     if (ImGui::Begin("Quest Helper##GW2QHHud", openPtr, flags)) {
+        ImGui::SetWindowFontScale(scale);
+
+        if (!applySizeNow && !snap.settings.lockHud && !ImGui::IsMouseDown(0)) {
+            ImVec2 winSz = ImGui::GetWindowSize();
+            if (std::abs(winSz.x - snap.settings.hudWidth) > 1.5f ||
+                std::abs(winSz.y - snap.settings.hudHeight) > 1.5f) {
+                AddonSettings resized = snap.settings;
+                resized.hudWidth      = std::clamp(winSz.x, 280.0f, 1100.0f);
+                resized.hudHeight     = std::clamp(winSz.y, 160.0f, 1000.0f);
+                resized.hudMaxHeight  = resized.hudHeight;
+                service_.UpdateDisplaySettings(resized);
+            }
+        }
+
         // Pinned Top Bar: Character | Map ... [Sync Icon] [Manage Icon]
         if (!snap.activeCharacter.empty()) {
             ImGui::TextColored(kColorGold, "%s", snap.activeCharacter.c_str());
@@ -753,7 +780,8 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
 
         if (interactive) {
             float rightEdge = ImGui::GetWindowContentRegionMax().x;
-            ImGui::SameLine(std::max(180.0f, rightEdge - 42.0f));
+            float btnSz     = std::max(16.0f, ImGui::GetTextLineHeight());
+            ImGui::SameLine(std::max(140.0f, rightEdge - (btnSz * 2.0f + 8.0f)));
 
             std::string syncTip = "Sync GW2 Account";
             if (snap.syncInProgress) {
@@ -783,12 +811,10 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
 
         ImGui::Separator();
 
-        float maxBodyH  = std::max(80.0f, snap.settings.hudMaxHeight - 58.0f);
-        float childH    = (hudBodyContentHeight_ > 1.0f) ? std::min(maxBodyH, hudBodyContentHeight_) : maxBodyH;
-
-        if (ImGui::BeginChild("##HudGoalsBody", ImVec2(bodyW, childH), false, ImGuiWindowFlags_None)) {
+        if (ImGui::BeginChild("##HudGoalsBody", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_None)) {
+            ImGui::SetWindowFontScale(scale);
             float viewBottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
-            float availW     = std::max(260.0f, ImGui::GetContentRegionAvail().x - 4.0f);
+            float availW     = std::max(200.0f, ImGui::GetContentRegionAvail().x - 4.0f);
             int clippedStepsBelow = 0;
 
             if (!snap.tokenValid && snap.settings.apiKey.empty()) {
@@ -823,15 +849,16 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
                 // 2. Entry Icon (GW2 icon texture when available, else vector emblem)
                 void* texSrv = (iconLookup_ && !ev.iconUrl.empty()) ? iconLookup_(ev.iconUrl) : nullptr;
                 if (texSrv) {
-                    ImGui::Image(texSrv, ImVec2(18.0f, 18.0f));
+                    float iconSz = 18.0f * scale;
+                    ImGui::Image(texSrv, ImVec2(iconSz, iconSz));
                     ImGui::SameLine(0.0f, 5.0f);
                 } else {
-                    DrawFallbackEntryEmblem(ev.entry.kind, 17.0f);
+                    DrawFallbackEntryEmblem(ev.entry.kind, 17.0f * scale);
                 }
 
                 // 3. Inline Active Map Pin + Clean Title
                 if (ev.matchesCurrentMap) {
-                    DrawMapPin(13.0f);
+                    DrawMapPin(13.0f * scale);
                 }
 
                 if (ev.completed) {
@@ -953,7 +980,8 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
 
                     char overlayBuf[64];
                     std::snprintf(overlayBuf, sizeof(overlayBuf), "%d / %d", ev.current, ev.target);
-                    DrawReadableProgressBar(fraction, availW, 18.0f, overlayBuf, ev.completed, ev.target);
+                    float barH = std::max(18.0f, ImGui::GetTextLineHeight() + 3.0f);
+                    DrawReadableProgressBar(fraction, availW, barH, overlayBuf, ev.completed, ev.target);
                 }
 
                 // 8. "Up Next" Strip When Completed (Achievement Stages Only)
@@ -1021,7 +1049,7 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
                         }
                     }
 
-                    bool useTwoCols = (visibleBits.size() > 8);
+                    bool useTwoCols = (visibleBits.size() > 8 && availW >= 360.0f * scale);
                     auto pinSubFn = [this](int childAchId, const std::string& label) {
                         service_.PinEntry(EntryKind::Achievement, childAchId, label);
                     };
@@ -1030,7 +1058,7 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
                     };
 
                     ImGui::Indent(8.0f);
-                    float stepAreaW = std::max(220.0f, availW - 10.0f);
+                    float stepAreaW = std::max(180.0f, availW - 10.0f);
                     for (size_t gIdx = 0; gIdx < groups.size(); ++gIdx) {
                         const auto& grp = groups[gIdx];
                         bool hasGroupHeader = !grp.area.empty();
@@ -1048,7 +1076,7 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
                                 for (const auto* bit : grp.items) {
                                     ImGui::TableNextColumn();
                                     RenderHudStepItem(*bit, !hasGroupHeader, interactive,
-                                                      viewBottom, clippedStepsBelow, service_, pinSubFn, toggleBitFn, lastCopiedWp_);
+                                                      viewBottom, clippedStepsBelow, service_, pinSubFn, toggleBitFn, openUrl_, lastCopiedWp_);
                                 }
                                 ImGui::EndTable();
                             }
@@ -1056,7 +1084,7 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
                         } else {
                             for (const auto* bit : grp.items) {
                                 RenderHudStepItem(*bit, !hasGroupHeader, interactive,
-                                                  viewBottom, clippedStepsBelow, service_, pinSubFn, toggleBitFn, lastCopiedWp_);
+                                                  viewBottom, clippedStepsBelow, service_, pinSubFn, toggleBitFn, openUrl_, lastCopiedWp_);
                             }
                         }
                     }
@@ -1100,7 +1128,6 @@ void UiRenderer::RenderHud(const UiSnapshot& snap, const LiveGameState& /*gameSt
             }
 
             ImGui::Dummy(ImVec2(1.0f, 4.0f));
-            hudBodyContentHeight_ = ImGui::GetCursorPosY() + 2.0f;
 
             // Smooth bottom fade + "+N more" pill when scrolled above bottom
             float scrollY = ImGui::GetScrollY();
@@ -1565,7 +1592,29 @@ void UiRenderer::RenderTabSettings(const UiSnapshot& snap) {
     changed |= ImGui::Checkbox("Hide Completed Collection Steps on HUD", &updated.hideCompletedBits);
 
     ImGui::SetNextItemWidth(220.0f);
-    changed |= ImGui::SliderFloat("HUD Max Height (before scroll)", &updated.hudMaxHeight, 180.0f, 800.0f, "%.0f px");
+    changed |= ImGui::SliderFloat("HUD UI Scale", &updated.hudScale, 0.75f, 1.50f, "%.2fx");
+
+    ImGui::SetNextItemWidth(220.0f);
+    bool widthChanged = ImGui::SliderFloat("HUD Width", &updated.hudWidth, 280.0f, 1000.0f, "%.0f px");
+    changed |= widthChanged;
+
+    ImGui::SetNextItemWidth(220.0f);
+    bool heightChanged = ImGui::SliderFloat("HUD Height", &updated.hudHeight, 160.0f, 950.0f, "%.0f px");
+    changed |= heightChanged;
+    ImGui::SameLine();
+    if (ImGui::Button("Reset HUD Size")) {
+        updated.hudWidth     = 440.0f;
+        updated.hudHeight    = 440.0f;
+        updated.hudMaxHeight = 440.0f;
+        updated.hudScale     = 1.0f;
+        pendingHudSizeApply_ = true;
+        changed = true;
+    }
+    if (widthChanged || heightChanged) {
+        updated.hudMaxHeight = updated.hudHeight;
+        pendingHudSizeApply_ = true;
+    }
+    ImGui::TextColored(kColorMuted, "   Tip: Drag any corner or edge of the unlocked HUD window to resize directly.");
 
     ImGui::SetNextItemWidth(220.0f);
     changed |= ImGui::SliderFloat("HUD Background Opacity", &updated.hudBgAlpha, 0.15f, 1.0f, "%.2f");

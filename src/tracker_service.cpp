@@ -141,14 +141,16 @@ void TrackerService::SaveSettingsToDiskLocked() {
 }
 
 void TrackerService::LoadStaticCachesFromDisk() {
-    std::string qRaw = ReadFileUtf8(fs::path(addonDir_) / "quests_cache.json");
-    std::string sRaw = ReadFileUtf8(fs::path(addonDir_) / "stories_cache.json");
-    std::string mRaw = ReadFileUtf8(fs::path(addonDir_) / "map_names_cache.json");
-    std::string cRaw = ReadFileUtf8(fs::path(addonDir_) / "ach_categories_cache.json");
+    std::string qRaw  = ReadFileUtf8(fs::path(addonDir_) / "quests_cache.json");
+    std::string sRaw  = ReadFileUtf8(fs::path(addonDir_) / "stories_cache.json");
+    std::string mRaw  = ReadFileUtf8(fs::path(addonDir_) / "map_names_cache.json");
+    std::string mgRaw = ReadFileUtf8(fs::path(addonDir_) / "map_geo_cache.json");
+    std::string cRaw  = ReadFileUtf8(fs::path(addonDir_) / "ach_categories_cache.json");
 
     std::unordered_map<int, QuestMeta> qMap;
     std::unordered_map<int, std::string> sMap;
     std::unordered_map<uint32_t, std::string> mMap;
+    std::unordered_map<uint32_t, MapGeometryMeta> mgMap;
     std::unordered_map<int, AchievementCategoryMeta> cMap;
 
     if (!qRaw.empty()) {
@@ -178,6 +180,40 @@ void TrackerService::LoadStaticCachesFromDisk() {
         ParseAchievementCategoriesJson(cRaw, cMap);
     }
 
+    if (!mgRaw.empty()) {
+        auto mgDoc = nlohmann::json::parse(mgRaw, nullptr, false);
+        if (!mgDoc.is_discarded() && mgDoc.is_object()) {
+            auto readPts = [](const nlohmann::json& arr, std::vector<MapCoordPoint>& dst) {
+                if (!arr.is_array()) return;
+                for (const auto& item : arr) {
+                    if (!item.is_object()) continue;
+                    MapCoordPoint pt{};
+                    pt.name     = item.value("n", "");
+                    pt.chatLink = item.value("l", "");
+                    pt.x        = item.value("x", 0.0);
+                    pt.y        = item.value("y", 0.0);
+                    if (!pt.name.empty() || !pt.chatLink.empty()) dst.push_back(std::move(pt));
+                }
+            };
+            for (auto it = mgDoc.begin(); it != mgDoc.end(); ++it) {
+                if (!it.value().is_object()) continue;
+                try {
+                    uint32_t mid = static_cast<uint32_t>(std::stoul(it.key()));
+                    if (mid == 0) continue;
+                    MapGeometryMeta g{};
+                    g.mapId   = mid;
+                    g.mapName = it.value().value("mapName", "");
+                    readPts(it.value().value("waypoints", nlohmann::json::array()), g.waypoints);
+                    readPts(it.value().value("sectors", nlohmann::json::array()), g.sectors);
+                    readPts(it.value().value("pois", nlohmann::json::array()), g.pois);
+                    g.loaded = !g.waypoints.empty();
+                    if (g.loaded) mgMap[mid] = std::move(g);
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (!qMap.empty()) {
         questMeta_       = std::move(qMap);
@@ -187,6 +223,11 @@ void TrackerService::LoadStaticCachesFromDisk() {
     if (!mMap.empty()) {
         for (const auto& kv : mMap) {
             if (!mapNames_.count(kv.first)) mapNames_[kv.first] = kv.second;
+        }
+    }
+    if (!mgMap.empty()) {
+        for (auto& kv : mgMap) {
+            if (!mapGeometries_.count(kv.first)) mapGeometries_[kv.first] = std::move(kv.second);
         }
     }
     if (!cMap.empty()) {
@@ -215,6 +256,27 @@ void TrackerService::SaveMapNamesCacheToDiskLocked() {
         }
     }
     WriteFileUtf8(fs::path(addonDir_) / "map_names_cache.json", obj.dump());
+}
+
+void TrackerService::SaveMapGeoCacheToDiskLocked() {
+    auto dumpPts = [](const std::vector<MapCoordPoint>& pts) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& pt : pts) {
+            arr.push_back({{"n", pt.name}, {"l", pt.chatLink}, {"x", pt.x}, {"y", pt.y}});
+        }
+        return arr;
+    };
+    nlohmann::json obj = nlohmann::json::object();
+    for (const auto& kv : mapGeometries_) {
+        if (kv.first == 0 || !kv.second.loaded) continue;
+        obj[std::to_string(kv.first)] = {
+            {"mapName", kv.second.mapName},
+            {"waypoints", dumpPts(kv.second.waypoints)},
+            {"sectors", dumpPts(kv.second.sectors)},
+            {"pois", dumpPts(kv.second.pois)}
+        };
+    }
+    WriteFileUtf8(fs::path(addonDir_) / "map_geo_cache.json", obj.dump());
 }
 
 void TrackerService::SaveAchCategoriesCacheToDiskLocked() {
@@ -483,7 +545,10 @@ void TrackerService::UpdateDisplaySettings(const AddonSettings& updated) {
     settings_.showProgressAlerts   = updated.showProgressAlerts;
     settings_.autoAdvanceQuestline = updated.autoAdvanceQuestline;
     settings_.hudBgAlpha           = std::clamp(updated.hudBgAlpha, 0.15f, 1.0f);
-    settings_.hudMaxHeight         = std::clamp(updated.hudMaxHeight, 180.0f, 900.0f);
+    settings_.hudWidth             = std::clamp(updated.hudWidth, 280.0f, 1100.0f);
+    settings_.hudHeight            = std::clamp(updated.hudHeight, 160.0f, 1000.0f);
+    settings_.hudMaxHeight         = settings_.hudHeight;
+    settings_.hudScale             = std::clamp(updated.hudScale, 0.75f, 1.50f);
     settings_.refreshIntervalSec   = std::clamp(updated.refreshIntervalSec, 30, 900);
     SaveSettingsToDiskLocked();
     RebuildEvaluatedCacheLocked();
@@ -591,7 +656,8 @@ void TrackerService::RebuildEvaluatedCacheLocked() {
             wikiGuides_,
             achievementNameToId_,
             chainInfoByAchId_,
-            navRoadmaps_));
+            navRoadmaps_,
+            mapGeometries_));
     }
 
     if (settings_.prioritizeCurrentMap && !activeMapName.empty()) {
@@ -817,6 +883,17 @@ void TrackerService::ResolveWikiGuidesAndChainsForAchievements(const std::vector
         }
 
         QuestlineChainInfo chainInfo{};
+        std::vector<std::string> candidateAreas;
+        bool isCategoryAch = false;
+        std::vector<int> catSubIds;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto mIt = achievementMeta_.find(achId);
+            if (mIt != achievementMeta_.end()) {
+                isCategoryAch = mIt->second.isCategoryDisplay;
+                catSubIds     = mIt->second.categoryAchievementIds;
+            }
+        }
 
         // 1. Fetch Wiki page wikitext (step guides + navbox template name)
         std::string parsePath = "/api.php?action=parse&page=" + WikiTitleToUrlSlug(achName) +
@@ -827,6 +904,11 @@ void TrackerService::ResolveWikiGuidesAndChainsForAchievements(const std::vector
             chainInfo.navTemplateName  = guide.navTemplateName;
 
             for (auto& step : guide.steps) {
+                if (step.waypointChatLink.empty() && !step.area.empty()) {
+                    if (std::find(candidateAreas.begin(), candidateAreas.end(), step.area) == candidateAreas.end()) {
+                        candidateAreas.push_back(step.area);
+                    }
+                }
                 if (!step.waypointChatLink.empty() || step.waypointName.empty() || stopRequested_.load()) continue;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -856,6 +938,49 @@ void TrackerService::ResolveWikiGuidesAndChainsForAchievements(const std::vector
 
             std::lock_guard<std::mutex> lock(mutex_);
             wikiGuides_[achId] = std::move(guide);
+        }
+
+        // Collect zone hints for CategoryDisplay meta-achievements (e.g. "Return to the Domain of Istan" -> "Domain of Istan")
+        if (isCategoryAch) {
+            std::string lowerAch = ToLower(achName);
+            const std::string retThe = "return to the ";
+            const std::string ret    = "return to ";
+            if (lowerAch.rfind(retThe, 0) == 0 && achName.size() > retThe.size()) {
+                candidateAreas.push_back(achName.substr(retThe.size()));
+            } else if (lowerAch.rfind(ret, 0) == 0 && achName.size() > ret.size()) {
+                candidateAreas.push_back(achName.substr(ret.size()));
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (int sid : catSubIds) {
+                auto smIt = achievementMeta_.find(sid);
+                if (smIt != achievementMeta_.end()) {
+                    size_t col = smIt->second.name.find(": ");
+                    if (col != std::string::npos && col + 2 < smIt->second.name.size()) {
+                        std::string z = Trim(smIt->second.name.substr(col + 2));
+                        if (!z.empty() && std::find(candidateAreas.begin(), candidateAreas.end(), z) == candidateAreas.end()) {
+                            candidateAreas.push_back(z);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve map geometry for up to 3 uncached step/zone areas so closest waypoints work on any map
+        int resolvedAreasCount = 0;
+        for (const std::string& areaName : candidateAreas) {
+            if (stopRequested_.load() || resolvedAreasCount >= 3) break;
+            bool alreadyKnown = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                std::string dummyName, dummyLink;
+                alreadyKnown = FindClosestWaypointInMaps(mapGeometries_, areaName, "", dummyName, dummyLink);
+            }
+            if (alreadyKnown) continue;
+            uint32_t locMapId = ResolveLocationToMapId(areaName);
+            if (locMapId > 0) {
+                EnsureMapGeometryLoaded(locMapId);
+                ++resolvedAreasCount;
+            }
         }
 
         // 2. If page had a Questline Navbox Template (e.g. `Skyscale unlock nav`), parse & resolve all stages!
@@ -1041,6 +1166,127 @@ void TrackerService::EnsureAchievementCategoriesLoaded() {
     }
 }
 
+void TrackerService::EnsureMapGeometryLoaded(uint32_t mapId) {
+    if (mapId == 0 || stopRequested_.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (mapGeometries_.count(mapId) || checkedMapGeoIds_.count(mapId) || failedMapIds_.count(mapId)) {
+            return;
+        }
+        checkedMapGeoIds_.insert(mapId);
+    }
+
+    auto mResp = http_->GetHttps("api.guildwars2.com", "/v2/maps/" + std::to_string(mapId) + "?lang=en", "", &stopRequested_);
+    if (!mResp.ok() || stopRequested_.load()) return;
+
+    std::string mapName;
+    int continentId = 0, regionId = 0, defaultFloor = 0;
+    std::vector<int> floors;
+    if (!ParseMapDetailsJson(mResp.body, mapName, continentId, regionId, defaultFloor, floors)) {
+        return;
+    }
+
+    if (!mapName.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!mapNames_.count(mapId)) {
+            mapNames_[mapId] = mapName;
+            SaveMapNamesCacheToDiskLocked();
+        }
+    }
+
+    std::vector<int> floorCandidates;
+    auto pushFloor = [&](int f) {
+        if (std::find(floorCandidates.begin(), floorCandidates.end(), f) == floorCandidates.end()) {
+            floorCandidates.push_back(f);
+        }
+    };
+    pushFloor(defaultFloor);
+    if (std::find(floors.begin(), floors.end(), 49) != floors.end()) pushFloor(49);
+    for (int f : floors) pushFloor(f);
+
+    for (int floorId : floorCandidates) {
+        if (stopRequested_.load()) return;
+        std::string geoPath = "/v2/continents/" + std::to_string(continentId) +
+                              "/floors/" + std::to_string(floorId) +
+                              "/regions/" + std::to_string(regionId) +
+                              "/maps/" + std::to_string(mapId) + "?lang=en";
+        auto gResp = http_->GetHttps("api.guildwars2.com", geoPath, "", &stopRequested_);
+        if (!gResp.ok()) continue;
+
+        MapGeometryMeta geo{};
+        if (ParseContinentMapGeometryJson(gResp.body, mapId, mapName, geo)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            mapGeometries_[mapId] = std::move(geo);
+            SaveMapGeoCacheToDiskLocked();
+            RebuildEvaluatedCacheLocked();
+            return;
+        }
+    }
+}
+
+uint32_t TrackerService::ResolveLocationToMapId(const std::string& locationName) {
+    std::string cleanLoc = SanitizeWikiSearchTerm(locationName);
+    if (cleanLoc.empty() || stopRequested_.load()) return 0;
+    std::string lowerLoc = ToLower(cleanLoc);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto cacheIt = locationToMapIdCache_.find(lowerLoc);
+        if (cacheIt != locationToMapIdCache_.end()) return cacheIt->second;
+        for (const auto& kv : mapNames_) {
+            if (ToLower(kv.second) == lowerLoc) {
+                locationToMapIdCache_[lowerLoc] = kv.first;
+                return kv.first;
+            }
+        }
+    }
+
+    auto queryLoc = [&](const std::string& loc, std::string& outZone, uint32_t& outId) {
+        std::string smw = "[[Has context::Location]][[Has canonical name::" + loc +
+                          "]]|?Located in|?Has map id|limit=1";
+        auto resp = http_->GetHttps(
+            "wiki.guildwars2.com",
+            "/api.php?action=ask&query=" + UrlEncode(smw) + "&format=json",
+            "",
+            &stopRequested_);
+        if (resp.ok()) {
+            ParseWikiLocationMetaJson(resp.body, outZone, outId);
+        }
+    };
+
+    std::string locatedZone;
+    uint32_t mapId = 0;
+    queryLoc(cleanLoc, locatedZone, mapId);
+
+    if (mapId == 0 && !locatedZone.empty() && ToLower(locatedZone) != lowerLoc && !stopRequested_.load()) {
+        std::string cleanZone = SanitizeWikiSearchTerm(locatedZone);
+        if (!cleanZone.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto& kv : mapNames_) {
+                    if (ToLower(kv.second) == ToLower(cleanZone)) {
+                        mapId = kv.first;
+                        break;
+                    }
+                }
+            }
+            if (mapId == 0) {
+                std::string nestedZone;
+                queryLoc(cleanZone, nestedZone, mapId);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        locationToMapIdCache_[lowerLoc] = mapId;
+        if (!locatedZone.empty()) {
+            locationToMapIdCache_[ToLower(locatedZone)] = mapId;
+        }
+    }
+    return mapId;
+}
+
 void TrackerService::EnsureMetadataLoaded(const std::vector<TrackedEntry>& entries, uint32_t mapId) {
     bool needQuests = false;
     {
@@ -1091,6 +1337,7 @@ void TrackerService::EnsureMetadataLoaded(const std::vector<TrackedEntry>& entri
                 RebuildEvaluatedCacheLocked();
             }
         }
+        EnsureMapGeometryLoaded(mapId);
     }
 
     std::unordered_set<int> missingAch;

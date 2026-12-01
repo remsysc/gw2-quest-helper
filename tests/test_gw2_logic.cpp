@@ -176,7 +176,29 @@ public:
                 return r;
             }
             if (pathAndQuery.find("/v2/maps/1317") == 0) {
-                r.body = R"({"id": 1317, "name": "Dragonfall"})";
+                r.body = R"({
+                    "id": 1317,
+                    "name": "Dragonfall",
+                    "continent_id": 1,
+                    "region_id": 12,
+                    "default_floor": 1,
+                    "floors": [1, 49]
+                })";
+                return r;
+            }
+            if (pathAndQuery.find("/v2/continents/1/floors/49/regions/12/maps/1317") == 0) {
+                r.body = R"({
+                    "id": 1317,
+                    "name": "Dragonfall",
+                    "points_of_interest": {
+                        "3026": {"id": 3026, "name": "Melandru's Lost Domain Waypoint", "type": "waypoint", "coord": [46800, 49000], "chat_link": "[&BNILAAA=]"},
+                        "3027": {"id": 3027, "name": "Pact Command Waypoint", "type": "waypoint", "coord": [44500, 50500], "chat_link": "[&BN4LAAA=]"}
+                    },
+                    "sectors": {
+                        "1715": {"id": 1715, "name": "Melandru's Chalice", "coord": [46750, 49100]},
+                        "1720": {"id": 1720, "name": "Sky's Reach", "coord": [44400, 50400]}
+                    }
+                })";
                 return r;
             }
             if (pathAndQuery.find("/v2/maps/99999") == 0) {
@@ -365,16 +387,24 @@ void TestEndToEndQuestlineAndAutoAdvance() {
         if (snap.hasSyncedOnce && !snap.syncInProgress &&
             !snap.evaluatedEntries.empty() &&
             snap.evaluatedEntries[0].chain.hasParent &&
-            snap.evaluatedEntries[0].chain.hasNext) {
+            snap.evaluatedEntries[0].chain.hasNext &&
+            !snap.evaluatedEntries[0].bits.empty() &&
+            !snap.evaluatedEntries[0].bits[0].waypointChatLink.empty()) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    // 1. Verify Stage-Only Roadmap & Parent-First Next (when parent Newborn Skyscales #4714 is still incomplete,
-    //    finishing sub-collection Skyscale Eggs #4666 points to #4714, NOT prematurely to Saving Skyscales #4712!)
+    // 1. Verify Stage-Only Roadmap & Parent-First Next + Auto Closest Waypoint & Per-Objective Wiki URL
     const auto& eggs = snap.evaluatedEntries[0];
     assert(eggs.entry.id == 4666);
+    assert(eggs.bits.size() == 2);
+    assert(eggs.bits[0].area == "Sky's Reach");
+    assert(eggs.bits[0].waypointName == "Pact Command Waypoint");
+    assert(eggs.bits[0].waypointChatLink == "[&BN4LAAA=]");
+    assert(eggs.bits[0].wikiUrl == "https://wiki.guildwars2.com/wiki/Skyscale_Egg_1");
+    assert(eggs.bits[1].waypointChatLink == "[&BNILAAA=]");
+    assert(eggs.bits[1].wikiUrl == "https://wiki.guildwars2.com/wiki/Skyscale_Egg_17");
     assert(eggs.iconUrl == "https://render.guildwars2.com/file/EGG/90869.png");
     assert(eggs.chain.hasParent);
     assert(eggs.chain.parentId == 4714);
@@ -482,6 +512,7 @@ void TestCategoryDisplayAndMapFilterCache() {
     assert(istan.bits[0].childAchievementId == 5862);
     assert(istan.bits[0].completed == true);
     assert(istan.bits[0].label == "Treasure Hunter: Domain of Istan");
+    assert(istan.bits[0].wikiUrl == "https://wiki.guildwars2.com/wiki/Treasure_Hunter%3A_Domain_of_Istan");
     assert(istan.bits[1].childAchievementId == 5865);
     assert(istan.bits[1].completed == false);
     assert(istan.bits[1].label == "Ore Miner: Domain of Istan (2/10)");
@@ -670,6 +701,37 @@ void TestSubObjectiveCompletionAndNoDuplicates() {
     std::filesystem::remove_all(tempDir);
 }
 
+void TestHudResizeAndScaleSettings() {
+    // 1. Default values
+    AddonSettings defaults = DeserializeSettings("{}");
+    assert(defaults.hudWidth == 440.0f);
+    assert(defaults.hudHeight == 440.0f);
+    assert(defaults.hudScale == 1.0f);
+
+    // 2. Legacy settings.json with only hud_max_height falls back cleanly
+    AddonSettings legacy = DeserializeSettings(R"({"hud_max_height": 620.0})");
+    assert(legacy.hudMaxHeight == 620.0f);
+    assert(legacy.hudHeight == 620.0f);
+    assert(legacy.hudWidth == 440.0f);
+
+    // 3. Round-trip persistence of hud_width, hud_height, hud_scale
+    AddonSettings custom{};
+    custom.hudWidth     = 615.0f;
+    custom.hudHeight    = 525.0f;
+    custom.hudMaxHeight = 525.0f;
+    custom.hudScale     = 1.25f;
+    AddonSettings roundTrip = DeserializeSettings(SerializeSettings(custom));
+    assert(roundTrip.hudWidth == 615.0f);
+    assert(roundTrip.hudHeight == 525.0f);
+    assert(roundTrip.hudScale == 1.25f);
+
+    // 4. Out-of-range values are clamped
+    AddonSettings clamped = DeserializeSettings(R"({"hud_width": 99.0, "hud_height": 2500.0, "hud_scale": 3.0})");
+    assert(clamped.hudWidth == 280.0f);
+    assert(clamped.hudHeight == 1000.0f);
+    assert(clamped.hudScale == 1.50f);
+}
+
 } // namespace
 
 int main() {
@@ -678,6 +740,7 @@ int main() {
     TestCategoryDisplayAndMapFilterCache();
     TestOptimisticLocalCheckOffAndReconciliation();
     TestSubObjectiveCompletionAndNoDuplicates();
-    std::cout << "All GW2 Quest Helper v1.6.3 tests passed!\n";
+    TestHudResizeAndScaleSettings();
+    std::cout << "All GW2 Quest Helper v1.8.0 tests passed!\n";
     return 0;
 }

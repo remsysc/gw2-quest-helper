@@ -98,10 +98,13 @@ private:
     void LoadStaticCachesFromDisk();
     void SaveQuestCacheToDisk(const std::string& questsJson, const std::string& storiesJson);
     void SaveMapNamesCacheToDiskLocked();
+    void SaveMapGeoCacheToDiskLocked();
     void SaveAchCategoriesCacheToDiskLocked();
 
     void PerformAccountSync(const std::string& apiKey, const std::string& activeChar);
     void EnsureAchievementCategoriesLoaded();
+    void EnsureMapGeometryLoaded(uint32_t mapId);
+    uint32_t ResolveLocationToMapId(const std::string& locationName);
     void EnsureMetadataLoaded(const std::vector<TrackedEntry>& entries, uint32_t mapId);
     void ResolveWikiGuidesAndChainsForAchievements(const std::vector<int>& achIds);
     void ResolveAchievementNamesBatch(const std::vector<std::string>& names);
@@ -134,6 +137,9 @@ private:
     uint32_t                                  activeMapId_ = 0;
     std::unordered_map<uint32_t, std::string> mapNames_;
     std::unordered_set<uint32_t>              failedMapIds_;
+    std::unordered_map<uint32_t, MapGeometryMeta> mapGeometries_;
+    std::unordered_set<uint32_t>              checkedMapGeoIds_;
+    std::unordered_map<std::string, uint32_t> locationToMapIdCache_;
 
     std::unordered_map<int, AchievementMeta>         achievementMeta_;
     std::unordered_map<std::string, int>             achievementNameToId_;

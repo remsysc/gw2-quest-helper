@@ -57,7 +57,7 @@ private:
     char editNoteBuf_[256]       = {};
 
     std::string lastCopiedWp_;
-    float       hudBodyContentHeight_ = 0.0f;
+    bool        pendingHudSizeApply_ = true;
 };
 
 } // namespace gw2qh

@@ -3,6 +3,22 @@
 All notable changes to **GW2 Quest Helper** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-11-28
+
+### Added
+- **Direct HUD Drag-to-Resize & Persistent Size**: Unlocked HUD windows can now be dragged from any corner or edge (`280x160` up to `1100x1000 px`), with custom `hud_width` and `hud_height` automatically saved to `settings.json` and adjustable via Settings sliders or a **Reset HUD Size** button.
+- **HUD UI Scale (`0.75x – 1.50x`)**: Added an **HUD UI Scale** slider in both **API Key & Settings** and the Raidcore Nexus Options pane (`hud_scale`), scaling HUD text, icons, pins, action buttons, and progress bar height proportionally.
+- **Responsive Step Grid**: Checklists adapt dynamically to the resized width and scale, smoothly switching between 2-column and 1-column layouts.
+
+### Fixed
+- **Double Scrollbar on HUD**: Added `ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse` on the outer HUD window and stretched `#HudGoalsBody` to fill available content height (`ImVec2(0, 0)`), preventing dual scrollbars when banners (such as copied `[&...]` waypoints) appear.
+
+## [1.7.0] - 2026-11-27
+
+### Added
+- **Coordinate-Based Closest Waypoint per Objective**: Automatically loads GW2 continent map geometry (`/v2/continents/{c}/floors/{f}/regions/{r}/maps/{mapId}`, cached in `map_geo_cache.json`) and resolves step areas via GW2 Wiki SMW location lookups so objectives without an explicit Wiki waypoint note automatically show the nearest Waypoint (`FindClosestWaypointInMaps`) for 1-click `[&...]` chat-link copy.
+- **Direct Per-Objective GW2 Wiki Links**: Each incomplete collection objective, sub-achievement (`CategoryDisplay` / meta-achievement child), or item/skin/mini step now resolves its own `wikiUrl` and renders an inline external Wiki icon button (`##StepWiki`) beside its waypoint button on the HUD.
+
 ## [1.6.3] - 2026-11-25
 
 ### Fixed
